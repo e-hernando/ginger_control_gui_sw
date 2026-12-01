@@ -70,4 +70,4 @@ Testing/
 # Recorded frames and Python caches
 records/
 __pycache__/
-.vscode_tags
+.vscode_ctags
