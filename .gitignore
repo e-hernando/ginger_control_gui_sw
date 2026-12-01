@@ -71,3 +71,5 @@ Testing/
 records/
 __pycache__/
 .vscode_ctags
+.vscode-ctags
+.vscode/*
