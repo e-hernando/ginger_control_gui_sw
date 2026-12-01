@@ -1,3 +1,4 @@
+set -e
 # Firmware update of SONDE board
 # Binary file sonde.bit must be present in local folder
 

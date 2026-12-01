@@ -1,3 +1,4 @@
+set -e
 # Control PWM for second set of LEDs
 # First argument is period
 # Second argument is cycle

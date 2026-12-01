@@ -1,3 +1,4 @@
+set -e
 # Set exposure time 
 # Argument is duration in microseconds in decimal
 

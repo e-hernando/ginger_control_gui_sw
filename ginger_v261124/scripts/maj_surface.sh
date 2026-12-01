@@ -1,3 +1,4 @@
+set -e
 # Firmware update of SURFACE board
 # Binary file surface.bit must be present in local folder
 

@@ -1,3 +1,4 @@
+set -e
 # Set FPS for periodic mode
 # Argument is period in microseconds in decimal
 

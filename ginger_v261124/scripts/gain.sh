@@ -1,3 +1,4 @@
+set -e
 # Set sensor gain 
 # Argument is gain value in decimal
 # Valid range is 0 to 480 (unchecked)
