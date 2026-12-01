@@ -11,6 +11,7 @@ void serial_flush(void);
 
 #define FLASH_PAGE_256 256 // in bytes
 #define FLASH_SECTOR_512K 512*1024/8 // convert into bytes; specified as 512kb
+#define ERASE_MAX_POLLS 5000 // at least 4ms per poll, i.e. 20s
 #define FLASH_PAGE_PROG 20000 // time in us to program a page; worst case specified as 10ms added to TX time. To be adjusted with scope
 
 #define OPCODE_WREN       0x06
@@ -30,7 +31,7 @@ void spi_print_id(void)
   serial_tx(7);
   usleep(4000);
   sts = serial_rx(7, &flash_id); 
-  if (sts == -1) {printf("Error checksum OPCODE_RDID\n"); exit(0);} 
+  if (sts == -1) {printf("Error checksum OPCODE_RDID\n"); exit(EXIT_FAILURE);} 
   else printf("Detected flash with ID 0x%06X\n", 0xffffff & flash_id);
 }
 
@@ -44,7 +45,7 @@ void spi_wr_en(void)
   serial_tx(4);
   usleep(4000);
   sts = serial_rx(7, &dat); 
-  if (sts == -1) {printf("Error checksum OPCODE_WREN\n"); exit(0);} 
+  if (sts == -1) {printf("Error checksum OPCODE_WREN\n"); exit(EXIT_FAILURE);} 
 }
 
 unsigned int spi_rd_stat(void)
@@ -58,14 +59,14 @@ unsigned int spi_rd_stat(void)
   serial_tx(5);
   usleep(4000);
   sts = serial_rx(7, &dat); 
-  if (sts == -1) {printf("Error checksum OPCODE_RDST\n"); exit(0);} 
+  if (sts == -1) {printf("Error checksum OPCODE_RDST\n"); exit(EXIT_FAILURE);} 
   return(dat);
 }
 
 void spi_erase_sect(unsigned int add)
 {
   unsigned int dat;
-  int sts;
+  int sts, polls = 0;
     
   spi_wr_en(); 
   serial_flush();
@@ -74,8 +75,9 @@ void spi_erase_sect(unsigned int add)
   serial_tx(7);
   usleep(4000);
   sts = serial_rx(7, &dat); 
-  if (sts == -1) {printf("Error checksum OPCODE_ERASE_SECT\n"); exit(0);} 
-  while(0x10000 & spi_rd_stat()); 
+  if (sts == -1) {printf("Error checksum OPCODE_ERASE_SECT\n"); exit(EXIT_FAILURE);} 
+  while(0x10000 & spi_rd_stat())
+    if (++polls > ERASE_MAX_POLLS) {printf("Timeout while erasing sector\n"); exit(EXIT_FAILURE);}
 }
 
 void spi_page_prog(int add)
@@ -91,20 +93,20 @@ void spi_page_prog(int add)
   serial_tx(FLASH_PAGE_256 + 7);
   usleep(36000);
   sts = serial_rx(7, &dat); 
-  if (sts == -1) {printf("Error checksum OPCODE_PAGE_PROG\n"); exit(0);} 
+  if (sts == -1) {printf("Error checksum OPCODE_PAGE_PROG\n"); exit(EXIT_FAILURE);} 
   usleep(FLASH_PAGE_PROG); // Wait for page write as specified in flash DS after RS422 end of communication
 }
 
 void maj_256_512K(int trgt)
 {
   int i, bitstream_dat, page_add, sect_num;
-  FILE *fptr, *fopen();
+  FILE *fptr;
   char filename[50];
 
   if (trgt) {target = 0x80; sprintf(filename, "surface.bit");}
   else {target = 0; sprintf(filename, "sonde.bit");}
   
-  if ((fptr = fopen(filename, "rb")) == NULL) {printf("Can't open bitstream file %s\n", filename), exit(0);}    
+  if ((fptr = fopen(filename, "rb")) == NULL) {printf("Can't open bitstream file %s\n", filename), exit(EXIT_FAILURE);}    
   spi_print_id();
   bitstream_dat = 0;
   sect_num = 0; 
@@ -118,7 +120,7 @@ void maj_256_512K(int trgt)
   printf("\n");
   fclose(fptr);
 
-  if ((fptr = fopen(filename, "rb")) == NULL) {printf("Can't open bitstream file %s\n", filename), exit(0);}
+  if ((fptr = fopen(filename, "rb")) == NULL) {printf("Can't open bitstream file %s\n", filename), exit(EXIT_FAILURE);}
   bitstream_dat = 0;
   page_add = 0;
   printf("Programming flash\n"); 
