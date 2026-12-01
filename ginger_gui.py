@@ -53,10 +53,10 @@ class VideoSurface(QWidget):
         return None
 
 
-class GingerWindow(QWidget):
+class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Ginger camera control")
+        self.setWindowTitle("Camera control")
         self.recorder = None
         self.command = None
         self.frame_count = 0
@@ -305,7 +305,7 @@ def main():
     Gst.init(None)
     app = QApplication(sys.argv)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    window = GingerWindow()
+    window = MainWindow()
     window.show()
     sys.exit(app.exec_())
 
