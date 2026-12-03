@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ginger camera GUI: live display, raw frame recording and camera controls."""
 import os
+import re
 import signal
 import sys
 import time
@@ -27,6 +28,7 @@ SCRIPTS_DIR = ROOT / "ginger_v261124" / "scripts"
 CURRENT_FRAME = Path("/dev/shm/ginger_curr_img.bin")
 UDP_PORT = 40962
 UDP_BUFFER_BYTES = 32 * 1024 * 1024
+NO_STREAM_TIMEOUT = 3.0  # seconds without a frame before the camera is considered absent
 
 PIPELINE = f"""
 udpsrc port={UDP_PORT} buffer-size={UDP_BUFFER_BYTES}
@@ -60,6 +62,11 @@ class MainWindow(QWidget):
         self.setWindowTitle("Camera control")
         self.recorder = None
         self.command = None
+        self.pipeline = None
+        self.valve = None
+        self.streaming = False
+        self.listen_started = 0.0
+        self.last_frame = None
         self.frame_count = 0
         self.last_tick = time.monotonic()
 
@@ -82,10 +89,12 @@ class MainWindow(QWidget):
         layout.addWidget(self.video, 1)
         layout.addWidget(side)
 
-        self._start_pipeline()
         timer = QTimer(self)
         timer.timeout.connect(self._refresh_status)
         timer.start(1000)
+        watchdog = QTimer(self)
+        watchdog.timeout.connect(self._watch_stream)
+        watchdog.start(100)
 
     def _build_status(self):
         box = QGroupBox("Status")
@@ -96,6 +105,9 @@ class MainWindow(QWidget):
         form.addRow("Streaming:", self.stream_status)
         form.addRow("Recording:", self.record_status)
         form.addRow("Received FPS:", self.fps_status)
+        self.video_button = QPushButton("Start video")
+        self.video_button.clicked.connect(self._toggle_video)
+        form.addRow(self.video_button)
         return box
 
     def _build_record(self):
@@ -111,6 +123,7 @@ class MainWindow(QWidget):
         layout.addLayout(row)
         self.record_button = QPushButton("Start recording")
         self.record_button.clicked.connect(self._toggle_recording)
+        self.record_button.setEnabled(False)
         layout.addWidget(self.record_button)
         return box
 
@@ -162,8 +175,11 @@ class MainWindow(QWidget):
             return
         self._run_script(self.led_group.checkedButton().property("script"), period, duty)
 
-    def _run_script(self, script, *values):
-        """Runs one camera script at a time, since they all share the serial port."""
+    def _run_script(self, script, *values, on_success=None):
+        """Runs one camera script at a time, since they all share the serial port.
+
+        on_success, if given, is called with the script output once it exits with code 0.
+        """
         args = [str(v) for v in values]
         label = " ".join([script, *args])
         self.controls.setEnabled(False)
@@ -177,6 +193,8 @@ class MainWindow(QWidget):
             self.controls.setEnabled(True)
             if code == 0 and exit_status == QProcess.NormalExit:
                 self._show_message(f"{label}: OK")
+                if on_success:
+                    on_success(output)
             else:
                 self._show_message(f"{label} failed: {output}", error=True)
 
@@ -188,6 +206,17 @@ class MainWindow(QWidget):
         self.command.finished.connect(done)
         self.command.errorOccurred.connect(failed)
         self.command.start("bash", [script, *args])
+
+    def _read_register(self, address, callback):
+        """Reads a register (hexadecimal address); callback receives its integer value."""
+        def parse(output):
+            match = re.search(r"Data ([0-9A-Fa-f]+)", output)
+            if match:
+                callback(int(match.group(1), 16))
+            else:
+                self._show_message(f"read.sh {address}: unexpected output: {output}", error=True)
+
+        self._run_script("read.sh", address, on_success=parse)
 
     def _choose_destination(self):
         folder = QFileDialog.getExistingDirectory(self, "Recording folder", self.destination.text())
@@ -243,7 +272,13 @@ class MainWindow(QWidget):
         self.record_status.setStyleSheet("color: red; font-weight: bold" if recording else "")
         self.browse_button.setEnabled(not recording)
 
-    def _start_pipeline(self):
+    def _toggle_video(self):
+        if self.pipeline:
+            self._stop_video()
+        else:
+            self._start_video()
+
+    def _start_video(self):
         self.pipeline = Gst.parse_launch(PIPELINE)
         self.valve = self.pipeline.get_by_name("record_valve")
         display = self.pipeline.get_by_name("display")
@@ -256,11 +291,56 @@ class MainWindow(QWidget):
         bus.add_signal_watch()
         bus.connect("message::element", self._on_element_message)
         bus.connect("message::error", self._on_pipeline_error)
+        self.last_frame = None
+        self.listen_started = time.monotonic()
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            self._stop_video()
             self._show_message("The video pipeline failed to start.", error=True)
+            return
+        self.video_button.setText("Stop video")
+        self._show_message("Waiting for the camera stream…")
+
+    def _stop_video(self):
+        if self.recorder:
+            self._stop_recording()
+        self.pipeline.get_bus().remove_signal_watch()
+        self.pipeline.set_state(Gst.State.NULL)
+        self.pipeline = self.valve = None
+        self._set_streaming(False)
+        self.video_button.setText("Start video")
+
+    def _set_streaming(self, streaming):
+        self.streaming = streaming
+        self.stream_status.setText("ON" if streaming else "OFF")
+        self.stream_status.setStyleSheet("color: green; font-weight: bold" if streaming else "")
+        self.record_button.setEnabled(streaming)
+        if streaming:
+            self._on_camera_connected()
+
+    def _on_camera_connected(self):
+        """Called each time the stream starts, meaning the camera is present.
+
+        The camera registers may differ from the GUI defaults, this is where they will be read back.
+        """
+        self._show_message("Camera connected.")
+
+    def _watch_stream(self):
+        """Switches the status to ON on the first frame, and stops the video if frames stop coming."""
+        if not self.pipeline:
+            return
+        if self.last_frame is not None and not self.streaming:
+            self._set_streaming(True)
+        reference = self.last_frame if self.last_frame is not None else self.listen_started
+        if time.monotonic() - reference > NO_STREAM_TIMEOUT:
+            was_streaming = self.streaming
+            self._stop_video()
+            self._show_message(
+                "Stream lost." if was_streaming else "No stream received, is the camera connected?",
+                error=True)
 
     def _count_frame(self, _pad, _info):
         self.frame_count += 1
+        self.last_frame = time.monotonic()
         return Gst.PadProbeReturn.OK
 
     def _on_element_message(self, _bus, message):
@@ -269,18 +349,14 @@ class MainWindow(QWidget):
 
     def _on_pipeline_error(self, _bus, message):
         error, _debug = message.parse_error()
-        if self.recorder:
-            self._stop_recording()
-        self.record_button.setEnabled(False)
-        self._show_message(f"Pipeline error, restart the application: {error.message}", error=True)
+        self._stop_video()
+        self._show_message(f"Pipeline error: {error.message}", error=True)
 
     def _refresh_status(self):
         now = time.monotonic()
         frames, self.frame_count = self.frame_count, 0
         fps = frames / (now - self.last_tick)
         self.last_tick = now
-        self.stream_status.setText("ON" if frames else "OFF")
-        self.stream_status.setStyleSheet("color: green; font-weight: bold" if frames else "")
         self.fps_status.setText(f"{fps:.1f}")
 
     def _show_message(self, text, error=False):
@@ -297,7 +373,8 @@ class MainWindow(QWidget):
         if recorder:
             self._stop_recording()
             recorder.waitForFinished(3000)
-        self.pipeline.set_state(Gst.State.NULL)
+        if self.pipeline:
+            self._stop_video()
         CURRENT_FRAME.unlink(missing_ok=True)
         event.accept()
 
