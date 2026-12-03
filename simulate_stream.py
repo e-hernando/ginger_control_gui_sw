@@ -40,7 +40,7 @@ def main():
     pipeline = (
         f"fdsrc fd=0 blocksize={WIDTH * HEIGHT * 2} "
         f"! rawvideoparse format=uyvy width={WIDTH} height={HEIGHT} framerate={args.fps}/1 "
-        f"! imagefreeze is-live=true ! video/x-raw,framerate={args.fps}/1 "
+        f"! imagefreeze ! video/x-raw,framerate={args.fps}/1 ! identity sync=true "  # no is-live before GStreamer 1.18
         f"! rtpvrawpay mtu=8000 ! udpsink host={args.host} port={args.port}"
     )
     try:
