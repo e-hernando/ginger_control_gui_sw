@@ -2,6 +2,13 @@
 
 GUI for Ginger camera display and control.
 
+## How video works
+
+The GUI starts without video. **Start video** opens the UDP listener; the first frame switches
+Streaming to ON, which means the camera is present. If no frame arrives within 3 seconds (or if the
+stream stops for 3 seconds later on), the listener is closed and Streaming goes back to OFF.
+Recording is only available while Streaming is ON.
+
 ## How recording works
 
 1. While recording, the video pipeline overwrites `/dev/shm/ginger_curr_img.bin` with each frame and
