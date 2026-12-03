@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 # Embedding the video relies on X11 window handles, including on Wayland desktops (XWayland).
@@ -200,7 +201,7 @@ class MainWindow(QWidget):
             self._start_recording()
 
     def _start_recording(self):
-        folder = Path(self.destination.text())
+        folder = Path(self.destination.text()) / datetime.now().strftime("%Y-%m-%d-%H:%M:%S")
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as error:
