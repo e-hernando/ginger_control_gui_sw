@@ -12,6 +12,7 @@ Scripts:
 ./pwm1.sh XXX YYY  Set PWM for 1st LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
 ./pwm2.sh XXX YYY  Set PWM for 2nd LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
 ./pwm.sh XXX YYY   Set PWM for all LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
+./read.sh ADDR     Read register ADDR (hexadecimal), prints "Data XX"
 ./as.sh            Display stream statistics
 ./maj_sonde.sh     Perform firmware update for sonde board
 ./maj_surface.sh   Perform firmware update for surface board
