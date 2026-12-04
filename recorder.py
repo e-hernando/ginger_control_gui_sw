@@ -10,16 +10,17 @@ from datetime import datetime
 import struct
 from pathlib import Path
 
+import numpy as np
+
 FRAME_WIDTH, FRAME_HEIGHT = 2048, 1536
 FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT * 2
-_LOW_NIBBLE = bytes(b & 0x0F for b in range(256))
 
 
 def convert_pixels(raw):
-    """Turns big-endian pixels 0x8A12 into little-endian 12-bit values 0x0A12 (bytes 12 0A)."""
-    pixels = bytearray(len(raw))
-    pixels[0::2] = raw[1::2]
-    pixels[1::2] = raw[0::2].translate(_LOW_NIBBLE)
+    """Turns big-endian pixels 0x8A12 into little-endian 16-bit values 0xA120 (12-bit value times 16)."""
+    pixels = np.frombuffer(raw, ">u2").astype("<u2")
+    pixels &= 0x0FFF
+    pixels <<= 4
     return pixels
 
 

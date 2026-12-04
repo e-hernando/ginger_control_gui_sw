@@ -19,14 +19,15 @@ Recording is only available while Streaming is ON.
    (`records/` by default).
 
 The camera sends 12-bit pixels on 2 big-endian bytes starting with 0x8 (`8A 12`). The conversion drops
-the 8 and writes little-endian (`12 0A`).
+the 8, multiplies the 12-bit value by 16 so that the image uses the full 16-bit range, and writes
+it little-endian (`8A 12` becomes `20 A1`). Dividing by 16 gives back the exact camera value.
 
 At 25 FPS a recording takes about 157 MB/s (566 GB per hour).
 
 ## Setup (Ubuntu 24.04)
 
 ```bash
-sudo apt install build-essential python3-gi python3-pyqt5 gir1.2-gst-plugins-base-1.0 python3-pil \
+sudo apt install build-essential python3-gi python3-pyqt5 gir1.2-gst-plugins-base-1.0 python3-pil python3-numpy \
     gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-gl
 cd ginger_v261124/dev_msg && cc msg.c serial.c maj.c -o ../scripts/msg
 ```
