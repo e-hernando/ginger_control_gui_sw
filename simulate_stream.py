@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Sends a still image as a fake camera stream, using the real camera pixel format.
 
-Each grayscale pixel becomes a 12-bit value stored on 2 big-endian bytes starting with 0x8.
+Each grayscale pixel g becomes the 2 camera bytes (0x80 | g >> 4, g): a marker 8 and the 4 least
+significant bits of the 12-bit value, then its 8 most significant bits.
 Without IMAGE, a horizontal gradient is sent.
 """
 import argparse
@@ -11,8 +12,7 @@ import subprocess
 from PIL import Image
 
 WIDTH, HEIGHT = 2048, 1536
-HIGH_BYTE = bytes(0x80 | (g >> 4) for g in range(256))
-LOW_BYTE = bytes(((g & 0x0F) << 4) | (g >> 4) for g in range(256))  # 12-bit value = g * 257 / 16
+MARKER_AND_LOW_BITS = bytes(0x80 | (g >> 4) for g in range(256))  # 12-bit value = g * 16 + g // 16
 
 
 def camera_frame(image_path):
@@ -23,8 +23,8 @@ def camera_frame(image_path):
         gray = Image.linear_gradient("L").rotate(90).resize((WIDTH, HEIGHT))
     gray = gray.tobytes()
     frame = bytearray(WIDTH * HEIGHT * 2)
-    frame[0::2] = gray.translate(HIGH_BYTE)
-    frame[1::2] = gray.translate(LOW_BYTE)
+    frame[0::2] = gray.translate(MARKER_AND_LOW_BITS)
+    frame[1::2] = gray
     return bytes(frame)
 
 
