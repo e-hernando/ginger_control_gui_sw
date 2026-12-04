@@ -17,10 +17,17 @@ FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT * 2
 
 
 def convert_pixels(raw):
-    """Turns big-endian pixels 0x8A12 into little-endian 16-bit values 0xA120 (12-bit value times 16)."""
-    pixels = np.frombuffer(raw, ">u2").astype("<u2")
-    pixels &= 0x0FFF
-    pixels <<= 4
+    """
+    HH carries the 8 most significant bits and N the 4 least significant ones; the 8 is a marker.
+    """
+    # Read as little endian (auto reorder)
+    words = np.frombuffer(raw, "<u2")
+    
+    # Take only the stronger byte 
+    pixels = words & 0xFF00
+    
+    # Combine stronger byte (from above line) with lesser quartet x16 (equivalent to shift < by 4)
+    pixels |= (words & 0x000F) << 4
     return pixels
 
 

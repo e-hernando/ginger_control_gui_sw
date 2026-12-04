@@ -18,9 +18,10 @@ Recording is only available while Streaming is ON.
    Each recording goes to its own `YYYY-MM-DD-HH:MM:SS` folder inside the selected destination
    (`records/` by default).
 
-The camera sends 12-bit pixels on 2 big-endian bytes starting with 0x8 (`8A 12`). The conversion drops
-the 8, multiplies the 12-bit value by 16 so that the image uses the full 16-bit range, and writes
-it little-endian (`8A 12` becomes `20 A1`). Dividing by 16 gives back the exact camera value.
+The camera sends each 12-bit pixel on 2 bytes `8N HH`: a marker 8 and the 4 least significant bits N,
+then the 8 most significant bits HH. The conversion drops the marker and multiplies the value by 16 so that
+the image uses the full 16-bit range (`8A 12` becomes the value 0x12A0). Dividing by 16 gives back the exact
+camera value.
 
 At 25 FPS a recording takes about 157 MB/s (566 GB per hour).
 
