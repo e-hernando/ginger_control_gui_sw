@@ -3,6 +3,7 @@
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -20,7 +21,7 @@ from gi.repository import Gst, GstVideo  # noqa: E402
 from PyQt5.QtCore import QProcess, Qt, QTimer  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QPushButton, QRadioButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -41,6 +42,21 @@ split. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstr
        ! valve name=record_valve drop=true
        ! multifilesink location={CURRENT_FRAME} post-messages=true sync=false async=false
 """
+
+SONDE_ADDR=0x8006
+SURFACE_ADDR=0xC006
+FIRMWARE_CODE_ADDR=0xC007
+TEMP_ADDR=0x8018
+
+EXPOSURE_ADDR=0x8056
+FPS_MODE_ADDR=0x8053
+FRAME_PERIOD_ADDR=0x8054
+IMPACT_DELAY_1_ADDR=0x8052
+IMPACT_DELAY_2_ADDR=0x8057
+GAIN_ADDR_H=0x3515
+GAIN_ADDR_L=0x3514
+PWM_PERIOD_ADDR=0x80B1
+PWM_CYCLE_ADDR=0x80B2
 
 
 class VideoSurface(QWidget):
@@ -83,7 +99,7 @@ class MainWindow(QWidget):
         panel.addWidget(self.message)
         side = QWidget()
         side.setLayout(panel)
-        side.setFixedWidth(380)
+        side.setFixedWidth(470)
 
         layout = QHBoxLayout(self)
         layout.addWidget(self.video, 1)
@@ -138,18 +154,39 @@ class MainWindow(QWidget):
             box.setSuffix(suffix)
             return box
 
-        def apply_row(label, widget, script):
+        def apply_row(label, widget, script) -> list[QWidget]:
             button = QPushButton("Set")
             button.clicked.connect(lambda: self._run_script(script, widget.value()))
             row = QHBoxLayout()
             row.addWidget(widget, 1)
             row.addWidget(button)
             form.addRow(label, row)
+            return [widget,button]
 
-        apply_row("Frame period:", spin(1, 10_000_000, 40_000, " µs"), "fps.sh")
-        apply_row("Exposure:", spin(1, 10_000_000, 10_000, " µs"), "exp.sh")
-        apply_row("Gain:", spin(0, 480, 0), "gain.sh")
+        # The FPS mode radiobuttons
+        fps_mode_row = QHBoxLayout()
+        self.fps_mode_group = QButtonGroup(self)
+        for label in ("FPS", "1 after impact", "2 after impact"):
+            button = QRadioButton(label)
+            button.setProperty("script", "fps_mode.sh")
+            self.fps_mode_group.addButton(button)
+            fps_mode_row.addWidget(button)
+        self.fps_mode_group.buttons()[0].setChecked(True)
+        form.addRow("FPS Mode:", fps_mode_row)
+        self.frame_period_spin = spin(1, 10_000_000, 40_000, " µs")
+        self.delay_1_spin= spin(1, 10_000_000, 40_000, " µs")
+        self.delay_2_spin= spin(1, 10_000_000, 40_000, " µs")
+        form.addRow("Frame period:", self.frame_period_spin)
+        form.addRow("Delay 1 after impact:", self.delay_1_spin)
+        form.addRow("Delay 2 after impact:", self.delay_2_spin)
+        fps_mode_button = QPushButton("Set Frame Controls")
+        fps_mode_button.clicked.connect()
 
+
+        self.exposure_spin, self.exposure_button = apply_row("Exposure:", spin(1, 10_000_000, 10_000, " µs"), "exp.sh")
+        self.gain_spin, self.gain_button = apply_row("Gain:", spin(0, 480, 0), "gain.sh")
+
+        # The PWM Mode radiobuttons
         led_row = QHBoxLayout()
         self.led_group = QButtonGroup(self)
         for label, script in (("All", "pwm.sh"), ("Set 1", "pwm1.sh"), ("Set 2", "pwm2.sh")):
@@ -207,16 +244,56 @@ class MainWindow(QWidget):
         self.command.errorOccurred.connect(failed)
         self.command.start("bash", [script, *args])
 
-    def _read_register(self, address, callback):
-        """Reads a register (hexadecimal address); callback receives its integer value."""
-        def parse(output):
-            match = re.search(r"Data ([0-9A-Fa-f]+)", output)
-            if match:
-                callback(int(match.group(1), 16))
-            else:
-                self._show_message(f"read.sh {address}: unexpected output: {output}", error=True)
+    def _read_register(self, address):
+        """Reads a register (hexadecimal address); returns its integer value.
 
-        self._run_script("read.sh", address, on_success=parse)
+        Blocks until the script ends. Raises subprocess.SubprocessError or ValueError on failure.
+        """
+        result = subprocess.run(["bash", "read.sh", f"{address:X}"], cwd=SCRIPTS_DIR,
+                                capture_output=True, text=True, check=True, timeout=3)
+        match = re.search(r"Data ([0-9A-Fa-f]+)", result.stdout)
+        if not match:
+            raise ValueError(f"read.sh {address:X}: unexpected output: {result.stdout.strip()}")
+        return int(match.group(1), 16)
+
+    def _on_camera_disconnected(self):
+        """ Triggers when the camera is considered to be disconnected ; disable all controls except for start camera """
+        self.browse_button.setEnabled(False)
+        self.record_button.setEnabled(False)
+        self.pwm_duty.setEnabled(False)
+        self.pwm_period.setEnabled(False)
+        self.frame_period_spin.setEnabled(False)
+        self.exposure_spin.setEnabled(False)
+        self.exposure_button.setEnabled(False)
+        self.gain_spin.setEnabled(False)
+        self.gain_button.setEnabled(False)
+
+        self.video_button = QPushButton("Find Camera")
+        self.video_button.clicked.connect(self._find_camera)
+
+
+    def _on_camera_connected(self):
+        self.browse_button.setEnabled(False)
+        self.record_button.setEnabled(True)
+        self.pwm_duty.setEnabled(True)
+        self.pwm_period.setEnabled(True)
+        self.frame_period_spin.setEnabled(True)
+        self.exposure_spin.setEnabled(True)
+        self.exposure_button.setEnabled(True)
+        self.gain_spin.setEnabled(True)
+        self.gain_button.setEnabled(True)
+
+        self.video_button = QPushButton("Start video")
+        self.video_button.clicked.connect(self._start_video)
+
+    def _find_camera(self):
+        if self.readSurface:
+            self._show_message("Camera reconnected.", error=False)
+            
+            self._on_camera_connected()
+        else:
+            self._show_message("Could not find the camera", error=True)
+
 
     def _choose_destination(self):
         folder = QFileDialog.getExistingDirectory(self, "Recording folder", self.destination.text())
@@ -378,6 +455,45 @@ class MainWindow(QWidget):
         CURRENT_FRAME.unlink(missing_ok=True)
         event.accept()
 
+    def readSurface(self):
+        
+        surface = self._read_register(SURFACE_ADDR)
+        if surface == 0xCAFE0401:
+            return True
+        return False
+
+    def readSonde(self):
+        
+        sonde = self._read_register(SONDE_ADDR)
+        if sonde == 0xCAFE0215:
+            return True
+        return False
+
+    def readFps(self):
+
+        fps = self._read_register(FRAME_PERIOD_ADDR)
+
+        return fps
+
+    def readGain(self):
+        gain_h = self._read_register(GAIN_ADDR_H)
+        gain_l = self._read_register(GAIN_ADDR_L)
+
+        gain = gain_h << 8 + gain_l
+        return gain
+
+    def readExposure(self):
+        exposure = self._read_register(EXPOSURE_ADDR)
+        return exposure
+
+    def readPwmPeriod(self):
+        pwmPeriod = self._read_register(PWM_PERIOD_ADDR)
+        return pwmPeriod
+
+    def readPwmCycle(self):
+        pwmCycle = self._read_register(PWM_CYCLE_ADDR)
+        return pwmCycle
+        
 
 def main():
     Gst.init(None)
