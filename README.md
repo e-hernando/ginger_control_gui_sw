@@ -2,6 +2,24 @@
 
 GUI for Ginger camera display and control.
 
+## Camera detection
+
+At startup, and each time **Find camera** is pressed, the GUI reads the surface project code (`0xC006`,
+expected `CAFE0401`) then the sonde one (`0x8006`, expected `CAFE0215`). If one of them is missing, the
+problem is displayed, every control is greyed out and the video button becomes **Find camera**.
+The sensor temperature is read every 2 seconds; two failed reads in a row, or a lost stream with no
+answer from the boards, put the GUI back in this disconnected state.
+
+Once the camera is found, the current camera values (FPS mode, delays, threshold, exposure, gain, PWM)
+are read back into the controls, and the firmware codes (`0xC007`, `0x8007`) and the sensor temperature
+(`REG_18 / 1.2439 - 50`) are displayed.
+
+## Frame modes
+
+`FPS` is periodic (period in ms, 40 to 1000). `1 after impact` and `2 after impact` take one or two
+images after the impact threshold (0 to 65535) is reached, each after its delay in µs.
+The PWM period and duty are in µs (0 to 1000).
+
 ## How video works
 
 The GUI starts without video. **Start video** opens the UDP listener; the first frame switches

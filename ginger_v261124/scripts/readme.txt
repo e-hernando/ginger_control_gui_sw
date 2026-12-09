@@ -12,6 +12,10 @@ Scripts:
 ./pwm1.sh XXX YYY  Set PWM for 1st LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
 ./pwm2.sh XXX YYY  Set PWM for 2nd LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
 ./pwm.sh XXX YYY   Set PWM for all LEDs: XXX is period, YYY is cycle, in nanoseconds, decimal
+./fps_mode.sh X    Select FPS mode: 0 periodic, 1 one image after impact, 2 two images after impact
+./frame_delay_1.sh XXX  Delay of the 1st image after impact, microseconds, decimal
+./frame_delay_2.sh XXX  Delay of the 2nd image after impact, microseconds, decimal
+./impact_threshold.sh XXX  Impact threshold, range 0 to 65535, decimal
 ./read.sh ADDR     Read register ADDR (hexadecimal), prints "Data XX"
 ./as.sh            Display stream statistics
 ./maj_sonde.sh     Perform firmware update for sonde board
