@@ -20,8 +20,8 @@ gi.require_version("GstVideo", "1.0")
 from gi.repository import Gst, GstVideo  # noqa: E402
 from PyQt5.QtCore import QProcess, Qt, QTimer  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
-    QApplication, QButtonGroup, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QRadioButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -43,20 +43,27 @@ split. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstr
        ! multifilesink location={CURRENT_FRAME} post-messages=true sync=false async=false
 """
 
-SONDE_ADDR=0x8006
-SURFACE_ADDR=0xC006
-FIRMWARE_CODE_ADDR=0xC007
-TEMP_ADDR=0x8018
+SURFACE_ID_ADDR, SURFACE_ID = 0xC006, 0xCAFE0401  # project code of the surface board
+SONDE_ID_ADDR, SONDE_ID = 0x8006, 0xCAFE0215  # project code of the sonde board
+SURFACE_FIRMWARE_ADDR = 0xC007
+SONDE_FIRMWARE_ADDR = 0x8007
+TEMPERATURE_ADDR = 0x8018
+IMPACT_THRESHOLD_ADDR = 0x8051
+IMPACT_DELAY_1_ADDR = 0x8052
+FPS_MODE_ADDR = 0x8053  # 0: periodic, 1: one image after impact, 2: two images after impact
+FRAME_PERIOD_ADDR = 0x8054  # in µs
+EXPOSURE_ADDR = 0x8056  # in µs
+IMPACT_DELAY_2_ADDR = 0x8057
+GAIN_ADDR_H = 0x3515
+GAIN_ADDR_L = 0x3514
+PWM_PERIOD_ADDR = 0x80B1  # LED set 1, in FPGA clock counts
+PWM_CYCLE_ADDR = 0x80B2
+PWM_CLOCK_HZ = 46_037_946  # the pwm scripts convert nanoseconds to clock counts with this clock
 
-EXPOSURE_ADDR=0x8056
-FPS_MODE_ADDR=0x8053
-FRAME_PERIOD_ADDR=0x8054
-IMPACT_DELAY_1_ADDR=0x8052
-IMPACT_DELAY_2_ADDR=0x8057
-GAIN_ADDR_H=0x3515
-GAIN_ADDR_L=0x3514
-PWM_PERIOD_ADDR=0x80B1
-PWM_CYCLE_ADDR=0x80B2
+READ_TIMEOUT = 3.0  # seconds before a register read is considered failed
+NOT_AVAILABLE = "—"
+TEMPERATURE_REFRESH_MS = 2000
+MAX_READ_FAILURES = 2  # consecutive failed temperature reads before the camera is declared lost
 
 
 class VideoSurface(QWidget):
@@ -85,6 +92,8 @@ class MainWindow(QWidget):
         self.last_frame = None
         self.frame_count = 0
         self.last_tick = time.monotonic()
+        self.camera_present = False
+        self.read_failures = 0
 
         self.video = VideoSurface()
 
@@ -111,6 +120,12 @@ class MainWindow(QWidget):
         watchdog = QTimer(self)
         watchdog.timeout.connect(self._watch_stream)
         watchdog.start(100)
+        temperature_timer = QTimer(self)
+        temperature_timer.timeout.connect(self._refresh_temperature)
+        temperature_timer.start(TEMPERATURE_REFRESH_MS)
+
+        self._set_camera_present(False)
+        self._show_message("Looking for the camera…")
 
     def _build_status(self):
         box = QGroupBox("Status")
@@ -118,16 +133,22 @@ class MainWindow(QWidget):
         self.stream_status = QLabel("OFF")
         self.record_status = QLabel("OFF")
         self.fps_status = QLabel("0.0")
+        self.surface_firmware = QLabel(NOT_AVAILABLE)
+        self.sonde_firmware = QLabel(NOT_AVAILABLE)
+        self.temperature = QLabel(NOT_AVAILABLE)
         form.addRow("Streaming:", self.stream_status)
         form.addRow("Recording:", self.record_status)
         form.addRow("Received FPS:", self.fps_status)
-        self.video_button = QPushButton("Start video")
+        form.addRow("Surface firmware:", self.surface_firmware)
+        form.addRow("Sonde firmware:", self.sonde_firmware)
+        form.addRow("Sensor temperature:", self.temperature)
+        self.video_button = QPushButton("Find camera")
         self.video_button.clicked.connect(self._toggle_video)
         form.addRow(self.video_button)
         return box
 
     def _build_record(self):
-        box = QGroupBox("Recording")
+        self.record_box = box = QGroupBox("Recording")
         layout = QVBoxLayout(box)
         row = QHBoxLayout()
         self.destination = QLineEdit(str(ROOT / "records"))
@@ -154,39 +175,47 @@ class MainWindow(QWidget):
             box.setSuffix(suffix)
             return box
 
-        def apply_row(label, widget, script) -> list[QWidget]:
+        def float_spin(low, high, value, suffix):
+            box = QDoubleSpinBox()
+            box.setDecimals(3)
+            box.setRange(low, high)
+            box.setValue(value)
+            box.setSuffix(suffix)
+            return box
+
+        def apply_row(label, widget, script):
             button = QPushButton("Set")
             button.clicked.connect(lambda: self._run_script(script, widget.value()))
             row = QHBoxLayout()
             row.addWidget(widget, 1)
             row.addWidget(button)
             form.addRow(label, row)
-            return [widget,button]
+            return widget, button
 
-        # The FPS mode radiobuttons
         fps_mode_row = QHBoxLayout()
         self.fps_mode_group = QButtonGroup(self)
-        for label in ("FPS", "1 after impact", "2 after impact"):
+        for mode, label in enumerate(("FPS", "1 after impact", "2 after impact")):
             button = QRadioButton(label)
-            button.setProperty("script", "fps_mode.sh")
-            self.fps_mode_group.addButton(button)
+            self.fps_mode_group.addButton(button, mode)
             fps_mode_row.addWidget(button)
-        self.fps_mode_group.buttons()[0].setChecked(True)
-        form.addRow("FPS Mode:", fps_mode_row)
-        self.frame_period_spin = spin(1, 10_000_000, 40_000, " µs")
-        self.delay_1_spin= spin(1, 10_000_000, 40_000, " µs")
-        self.delay_2_spin= spin(1, 10_000_000, 40_000, " µs")
+        form.addRow("FPS mode:", fps_mode_row)
+        self.frame_period_spin = float_spin(40, 1000, 40, " ms")
+        self.delay_1_spin = spin(0, 10_000_000, 0, " µs")
+        self.delay_2_spin = spin(0, 10_000_000, 0, " µs")
         form.addRow("Frame period:", self.frame_period_spin)
         form.addRow("Delay 1 after impact:", self.delay_1_spin)
         form.addRow("Delay 2 after impact:", self.delay_2_spin)
-        fps_mode_button = QPushButton("Set Frame Controls")
-        fps_mode_button.clicked.connect()
+        frame_button = QPushButton("Set frame controls")
+        frame_button.clicked.connect(self._apply_frame_controls)
+        form.addRow(frame_button)
+        self.threshold_spin, self.threshold_button = apply_row(
+            "Impact threshold:", spin(0, 65535, 0), "impact_threshold.sh")
+        self.fps_mode_group.buttonToggled.connect(lambda *_: self._update_mode_widgets())
+        self.fps_mode_group.button(0).setChecked(True)
 
+        self.exposure_spin, _ = apply_row("Exposure:", spin(1, 10_000_000, 10_000, " µs"), "exp.sh")
+        self.gain_spin, _ = apply_row("Gain:", spin(0, 480, 0), "gain.sh")
 
-        self.exposure_spin, self.exposure_button = apply_row("Exposure:", spin(1, 10_000_000, 10_000, " µs"), "exp.sh")
-        self.gain_spin, self.gain_button = apply_row("Gain:", spin(0, 480, 0), "gain.sh")
-
-        # The PWM Mode radiobuttons
         led_row = QHBoxLayout()
         self.led_group = QButtonGroup(self)
         for label, script in (("All", "pwm.sh"), ("Set 1", "pwm1.sh"), ("Set 2", "pwm2.sh")):
@@ -196,8 +225,8 @@ class MainWindow(QWidget):
             led_row.addWidget(button)
         self.led_group.buttons()[0].setChecked(True)
         form.addRow("LEDs:", led_row)
-        self.pwm_period = spin(0, 1_000_000_000, 1_000_000, " ns")
-        self.pwm_duty = spin(0, 1_000_000_000, 0, " ns")
+        self.pwm_period = float_spin(0, 1000, 1000, " µs")
+        self.pwm_duty = float_spin(0, 1000, 0, " µs")
         form.addRow("PWM period:", self.pwm_period)
         form.addRow("PWM duty:", self.pwm_duty)
         pwm_button = QPushButton("Set PWM")
@@ -205,12 +234,41 @@ class MainWindow(QWidget):
         form.addRow(pwm_button)
         return self.controls
 
+    def _update_mode_widgets(self):
+        """Enables only the settings used by the selected FPS mode."""
+        mode = self.fps_mode_group.checkedId()
+        self.frame_period_spin.setEnabled(mode == 0)
+        self.delay_1_spin.setEnabled(mode >= 1)
+        self.delay_2_spin.setEnabled(mode == 2)
+        self.threshold_spin.setEnabled(mode >= 1)
+        self.threshold_button.setEnabled(mode >= 1)
+
+    def _apply_frame_controls(self):
+        """Sets the FPS mode, then the values this mode uses (fps.sh itself selects mode 0)."""
+        mode = self.fps_mode_group.checkedId()
+        if mode == 0:
+            steps = [("fps.sh", round(self.frame_period_spin.value() * 1000))]
+        else:
+            steps = [("fps_mode.sh", mode), ("frame_delay_1.sh", self.delay_1_spin.value())]
+            if mode == 2:
+                steps.append(("frame_delay_2.sh", self.delay_2_spin.value()))
+        self._run_sequence(steps)
+
     def _apply_pwm(self):
         period, duty = self.pwm_period.value(), self.pwm_duty.value()
         if duty > period:
             self._show_message("PWM duty cannot exceed the period.", error=True)
             return
-        self._run_script(self.led_group.checkedButton().property("script"), period, duty)
+        # The pwm scripts take nanoseconds.
+        script = self.led_group.checkedButton().property("script")
+        self._run_script(script, round(period * 1000), round(duty * 1000))
+
+    def _run_sequence(self, steps):
+        """Runs (script, *values) steps one after the other, stopping at the first failure."""
+        script, *values = steps[0]
+        rest = steps[1:]
+        self._run_script(script, *values,
+                         on_success=(lambda _output: self._run_sequence(rest)) if rest else None)
 
     def _run_script(self, script, *values, on_success=None):
         """Runs one camera script at a time, since they all share the serial port.
@@ -227,7 +285,7 @@ class MainWindow(QWidget):
 
         def done(code, exit_status):
             output = bytes(self.command.readAll()).decode(errors="replace").strip()
-            self.controls.setEnabled(True)
+            self.controls.setEnabled(self.camera_present)
             if code == 0 and exit_status == QProcess.NormalExit:
                 self._show_message(f"{label}: OK")
                 if on_success:
@@ -237,63 +295,128 @@ class MainWindow(QWidget):
 
         def failed(error):
             if error == QProcess.FailedToStart:
-                self.controls.setEnabled(True)
+                self.controls.setEnabled(self.camera_present)
                 self._show_message(f"Cannot start {label}", error=True)
 
         self.command.finished.connect(done)
         self.command.errorOccurred.connect(failed)
         self.command.start("bash", [script, *args])
 
-    def _read_register(self, address):
-        """Reads a register (hexadecimal address); returns its integer value.
+    def _command_running(self):
+        return self.command is not None and self.command.state() != QProcess.NotRunning
 
-        Blocks until the script ends. Raises subprocess.SubprocessError or ValueError on failure.
+    def _read_register(self, address):
+        """Reads a register; returns its integer value.
+
+        Blocks until the script ends, so it must not run while a command uses the serial port.
+        Raises RuntimeError on failure.
         """
-        result = subprocess.run(["bash", "read.sh", f"{address:X}"], cwd=SCRIPTS_DIR,
-                                capture_output=True, text=True, check=True, timeout=3)
-        match = re.search(r"Data ([0-9A-Fa-f]+)", result.stdout)
+        try:
+            result = subprocess.run(["bash", "read.sh", f"{address:X}"], cwd=SCRIPTS_DIR,
+                                    capture_output=True, text=True, timeout=READ_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            raise RuntimeError(f"read {address:X}: {error}") from error
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode != 0:
+            raise RuntimeError(f"read {address:X}: {output or f'exit code {result.returncode}'}")
+        match = re.search(r"Data ([0-9A-Fa-f]+)", output)
         if not match:
-            raise ValueError(f"read.sh {address:X}: unexpected output: {result.stdout.strip()}")
+            raise RuntimeError(f"read {address:X}: unexpected output: {output}")
         return int(match.group(1), 16)
 
-    def _on_camera_disconnected(self):
-        """ Triggers when the camera is considered to be disconnected ; disable all controls except for start camera """
-        self.browse_button.setEnabled(False)
-        self.record_button.setEnabled(False)
-        self.pwm_duty.setEnabled(False)
-        self.pwm_period.setEnabled(False)
-        self.frame_period_spin.setEnabled(False)
-        self.exposure_spin.setEnabled(False)
-        self.exposure_button.setEnabled(False)
-        self.gain_spin.setEnabled(False)
-        self.gain_button.setEnabled(False)
+    def _probe_camera(self):
+        """Checks the surface board, then the sonde board. Returns the problem found, or None."""
+        for name, address, expected in (("Surface", SURFACE_ID_ADDR, SURFACE_ID),
+                                        ("Sonde", SONDE_ID_ADDR, SONDE_ID)):
+            try:
+                code = self._read_register(address)
+            except RuntimeError as error:
+                return f"{name} not available ({error})"
+            if code != expected:
+                return f"{name} not available: project code {code:08X} instead of {expected:08X}"
+        return None
 
-        self.video_button = QPushButton("Find Camera")
-        self.video_button.clicked.connect(self._find_camera)
-
-
-    def _on_camera_connected(self):
-        self.browse_button.setEnabled(False)
-        self.record_button.setEnabled(True)
-        self.pwm_duty.setEnabled(True)
-        self.pwm_period.setEnabled(True)
-        self.frame_period_spin.setEnabled(True)
-        self.exposure_spin.setEnabled(True)
-        self.exposure_button.setEnabled(True)
-        self.gain_spin.setEnabled(True)
-        self.gain_button.setEnabled(True)
-
-        self.video_button = QPushButton("Start video")
-        self.video_button.clicked.connect(self._start_video)
-
-    def _find_camera(self):
-        if self.readSurface:
-            self._show_message("Camera reconnected.", error=False)
-            
-            self._on_camera_connected()
+    def _connect_camera(self):
+        """Looks for the camera; when it answers, reads its current settings into the controls."""
+        if self._command_running():
+            return
+        problem = self._probe_camera()
+        if not problem:
+            try:
+                self._read_settings()
+            except RuntimeError as error:
+                problem = f"Cannot read the camera settings ({error})"
+        if problem:
+            self._set_camera_present(False, problem)
         else:
-            self._show_message("Could not find the camera", error=True)
+            self._set_camera_present(True, "Camera connected.")
 
+    def _read_settings(self):
+        """Reads the settings currently in the camera. Raises RuntimeError if a read fails."""
+        read = self._read_register
+        surface_firmware = read(SURFACE_FIRMWARE_ADDR)
+        sonde_firmware = read(SONDE_FIRMWARE_ADDR)
+        temperature = read(TEMPERATURE_ADDR)
+        mode = read(FPS_MODE_ADDR)
+        period = read(FRAME_PERIOD_ADDR)
+        delay_1 = read(IMPACT_DELAY_1_ADDR)
+        delay_2 = read(IMPACT_DELAY_2_ADDR)
+        threshold = read(IMPACT_THRESHOLD_ADDR)
+        exposure = read(EXPOSURE_ADDR)
+        gain = (read(GAIN_ADDR_H) << 8) + read(GAIN_ADDR_L)
+        pwm_period = read(PWM_PERIOD_ADDR)
+        pwm_cycle = read(PWM_CYCLE_ADDR)
+
+        self.surface_firmware.setText(f"{surface_firmware:08X}")
+        self.sonde_firmware.setText(f"{sonde_firmware:08X}")
+        self._show_temperature(temperature)
+        button = self.fps_mode_group.button(mode)
+        if button:
+            button.setChecked(True)
+        self.frame_period_spin.setValue(period / 1000)
+        self.delay_1_spin.setValue(delay_1)
+        self.delay_2_spin.setValue(delay_2)
+        self.threshold_spin.setValue(threshold)
+        self.exposure_spin.setValue(exposure)
+        self.gain_spin.setValue(gain)
+        self.pwm_period.setValue(pwm_period * 1e6 / PWM_CLOCK_HZ)
+        self.pwm_duty.setValue(pwm_cycle * 1e6 / PWM_CLOCK_HZ)
+
+    def _show_temperature(self, register):
+        self.temperature.setText(f"{register / 1.2439 - 50:.1f} °C")
+
+    def _refresh_temperature(self):
+        """Shows the sensor temperature; repeated read failures mean the camera is gone."""
+        if not self.camera_present or self._command_running():
+            return
+        try:
+            self._show_temperature(self._read_register(TEMPERATURE_ADDR))
+            self.read_failures = 0
+        except RuntimeError as error:
+            self.read_failures += 1
+            if self.read_failures >= MAX_READ_FAILURES:
+                self._set_camera_present(False, f"Camera lost ({error})")
+
+    def _set_camera_present(self, present, message=None):
+        """Switches between the connected IHM and the disconnected one (everything greyed out)."""
+        self.camera_present = present
+        self.read_failures = 0
+        if not present:
+            if self.pipeline:
+                self._stop_video()
+            for label in (self.surface_firmware, self.sonde_firmware, self.temperature):
+                label.setText(NOT_AVAILABLE)
+        self.controls.setEnabled(present)
+        self.record_box.setEnabled(present)
+        self._update_video_button()
+        if message:
+            self._show_message(message, error=not present)
+
+    def _update_video_button(self):
+        if not self.camera_present:
+            self.video_button.setText("Find camera")
+        else:
+            self.video_button.setText("Stop video" if self.pipeline else "Start video")
 
     def _choose_destination(self):
         folder = QFileDialog.getExistingDirectory(self, "Recording folder", self.destination.text())
@@ -350,7 +473,9 @@ class MainWindow(QWidget):
         self.browse_button.setEnabled(not recording)
 
     def _toggle_video(self):
-        if self.pipeline:
+        if not self.camera_present:
+            self._connect_camera()
+        elif self.pipeline:
             self._stop_video()
         else:
             self._start_video()
@@ -374,7 +499,7 @@ class MainWindow(QWidget):
             self._stop_video()
             self._show_message("The video pipeline failed to start.", error=True)
             return
-        self.video_button.setText("Stop video")
+        self._update_video_button()
         self._show_message("Waiting for the camera stream…")
 
     def _stop_video(self):
@@ -384,22 +509,13 @@ class MainWindow(QWidget):
         self.pipeline.set_state(Gst.State.NULL)
         self.pipeline = self.valve = None
         self._set_streaming(False)
-        self.video_button.setText("Start video")
+        self._update_video_button()
 
     def _set_streaming(self, streaming):
         self.streaming = streaming
         self.stream_status.setText("ON" if streaming else "OFF")
         self.stream_status.setStyleSheet("color: green; font-weight: bold" if streaming else "")
         self.record_button.setEnabled(streaming)
-        if streaming:
-            self._on_camera_connected()
-
-    def _on_camera_connected(self):
-        """Called each time the stream starts, meaning the camera is present.
-
-        The camera registers may differ from the GUI defaults, this is where they will be read back.
-        """
-        self._show_message("Camera connected.")
 
     def _watch_stream(self):
         """Switches the status to ON on the first frame, and stops the video if frames stop coming."""
@@ -411,9 +527,13 @@ class MainWindow(QWidget):
         if time.monotonic() - reference > NO_STREAM_TIMEOUT:
             was_streaming = self.streaming
             self._stop_video()
-            self._show_message(
-                "Stream lost." if was_streaming else "No stream received, is the camera connected?",
-                error=True)
+            message = "Stream lost." if was_streaming else "No stream received."
+            # Without a stream, check whether the camera still answers on the serial port.
+            problem = self._probe_camera()
+            if problem:
+                self._set_camera_present(False, f"{message} {problem}")
+            else:
+                self._show_message(message, error=True)
 
     def _count_frame(self, _pad, _info):
         self.frame_count += 1
@@ -455,45 +575,6 @@ class MainWindow(QWidget):
         CURRENT_FRAME.unlink(missing_ok=True)
         event.accept()
 
-    def readSurface(self):
-        
-        surface = self._read_register(SURFACE_ADDR)
-        if surface == 0xCAFE0401:
-            return True
-        return False
-
-    def readSonde(self):
-        
-        sonde = self._read_register(SONDE_ADDR)
-        if sonde == 0xCAFE0215:
-            return True
-        return False
-
-    def readFps(self):
-
-        fps = self._read_register(FRAME_PERIOD_ADDR)
-
-        return fps
-
-    def readGain(self):
-        gain_h = self._read_register(GAIN_ADDR_H)
-        gain_l = self._read_register(GAIN_ADDR_L)
-
-        gain = gain_h << 8 + gain_l
-        return gain
-
-    def readExposure(self):
-        exposure = self._read_register(EXPOSURE_ADDR)
-        return exposure
-
-    def readPwmPeriod(self):
-        pwmPeriod = self._read_register(PWM_PERIOD_ADDR)
-        return pwmPeriod
-
-    def readPwmCycle(self):
-        pwmCycle = self._read_register(PWM_CYCLE_ADDR)
-        return pwmCycle
-        
 
 def main():
     Gst.init(None)
@@ -501,6 +582,7 @@ def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     window = MainWindow()
     window.show()
+    QTimer.singleShot(0, window._connect_camera)  # once the window is up, look for the camera
     sys.exit(app.exec_())
 
 
