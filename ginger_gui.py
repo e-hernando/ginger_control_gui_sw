@@ -203,13 +203,13 @@ class MainWindow(QWidget):
         self.delay_1_spin = spin(0, 10_000_000, 0, " µs")
         self.delay_2_spin = spin(0, 10_000_000, 0, " µs")
         form.addRow("Frame period:", self.frame_period_spin)
+        self.threshold_spin = spin(0, 65535, 0)
+        form.addRow("Impact threshold:", self.threshold_spin)
         form.addRow("Delay 1 after impact:", self.delay_1_spin)
         form.addRow("Delay 2 after impact:", self.delay_2_spin)
         frame_button = QPushButton("Set frame controls")
         frame_button.clicked.connect(self._apply_frame_controls)
         form.addRow(frame_button)
-        self.threshold_spin, self.threshold_button = apply_row(
-            "Impact threshold:", spin(0, 65535, 0), "impact_threshold.sh")
         self.fps_mode_group.buttonToggled.connect(lambda *_: self._update_mode_widgets())
         self.fps_mode_group.button(0).setChecked(True)
 
@@ -241,7 +241,6 @@ class MainWindow(QWidget):
         self.delay_1_spin.setEnabled(mode >= 1)
         self.delay_2_spin.setEnabled(mode == 2)
         self.threshold_spin.setEnabled(mode >= 1)
-        self.threshold_button.setEnabled(mode >= 1)
 
     def _apply_frame_controls(self):
         """Sets the FPS mode, then the values this mode uses (fps.sh itself selects mode 0)."""
@@ -249,7 +248,9 @@ class MainWindow(QWidget):
         if mode == 0:
             steps = [("fps.sh", round(self.frame_period_spin.value() * 1000))]
         else:
-            steps = [("fps_mode.sh", mode), ("frame_delay_1.sh", self.delay_1_spin.value())]
+            steps = [("fps_mode.sh", mode),
+                     ("impact_threshold.sh", self.threshold_spin.value()),
+                     ("frame_delay_1.sh", self.delay_1_spin.value())]
             if mode == 2:
                 steps.append(("frame_delay_2.sh", self.delay_2_spin.value()))
         self._run_sequence(steps)
