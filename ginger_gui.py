@@ -98,6 +98,7 @@ class MainWindow(QWidget):
         self.video = VideoSurface()
 
         panel = QVBoxLayout()
+        panel.addWidget(self._build_date_status())
         panel.addWidget(self._build_status())
         panel.addWidget(self._build_record())
         panel.addWidget(self._build_controls())
@@ -114,9 +115,13 @@ class MainWindow(QWidget):
         layout.addWidget(self.video, 1)
         layout.addWidget(side)
 
-        timer = QTimer(self)
-        timer.timeout.connect(self._refresh_status)
-        timer.start(1000)
+        date_timer = QTimer(self)
+        date_timer.timeout.connect(self._refresh_datetime)
+        date_timer.start(100)
+
+        fps_timer = QTimer(self)
+        fps_timer.timeout.connect(self._refresh_status)
+        fps_timer.start(1000)
         watchdog = QTimer(self)
         watchdog.timeout.connect(self._watch_stream)
         watchdog.start(100)
@@ -126,6 +131,31 @@ class MainWindow(QWidget):
 
         self._set_camera_present(False)
         self._show_message("Looking for the camera…")
+
+    def _build_date_status(self):
+        box = QGroupBox()
+        form = QHBoxLayout(box)
+        
+        dateBox = QHBoxLayout()
+        dateBox.setSpacing(0)
+        hourBox = QHBoxLayout()
+        hourBox.setSpacing(0)
+        date_title = QLabel("Date : ")
+        self.date_label = QLabel("CURRENT DATE")
+        self.date_label.setStyleSheet("color: red; font-weight: bold")
+        dateBox.addWidget(date_title)
+        dateBox.addWidget(self.date_label)
+        dateBox.addStretch()
+
+        hour_title = QLabel("Hour : ")
+        self.hour_label = QLabel("CURRENT HOUR")
+        self.hour_label.setStyleSheet("color: red; font-weight: bold")
+        hourBox.addWidget(hour_title)
+        hourBox.addWidget(self.hour_label)
+        hourBox.addStretch()
+        form.addLayout(dateBox)
+        form.addLayout(hourBox)
+        return box
 
     def _build_status(self):
         box = QGroupBox("Status")
@@ -549,6 +579,14 @@ class MainWindow(QWidget):
         error, _debug = message.parse_error()
         self._stop_video()
         self._show_message(f"Pipeline error: {error.message}", error=True)
+
+    def _refresh_datetime(self):
+        now = datetime.now()
+        date = now.date()
+        hours = now.time()
+        rounded_hours = hours.replace(hours.hour, hours.minute, hours.second, 0)
+        self.date_label.setText(str(date))
+        self.hour_label.setText(str(rounded_hours))
 
     def _refresh_status(self):
         now = time.monotonic()
